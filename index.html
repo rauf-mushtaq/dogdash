@@ -43,9 +43,12 @@
     -webkit-touch-callout: none;
   }
   #game {
+    position: absolute; left: 0; top: 0;
     background: linear-gradient(180deg, #0a0e2e 0%, #241a52 28%, #5a2472 52%, #b13d7c 72%, #ff7a5c 90%, #ffb37a 100%);
   }
-  #stage { will-change: transform; position: relative; width: 900px; height: 360px; flex: none; transform-origin: center center; }
+  /* the HUD layer: covers the screen's safe area, in game units, scaled to fit */
+  #stage { will-change: transform; position: absolute; left: 0; top: 0; width: 900px; height: 360px; transform-origin: 0 0; pointer-events: none; }
+  #stage .hudBtn { pointer-events: auto; }
 
   /* ---------- in-game HUD ---------- */
   #hud, #best, #points {
@@ -145,7 +148,7 @@
     border-radius: 999px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.4);
   }
   #rotateHint {
-    position: absolute; top: calc(env(safe-area-inset-top) + 8px); left: 50%; transform: translateX(-50%);
+    position: absolute; bottom: calc(env(safe-area-inset-bottom) + 12px); left: 50%; transform: translateX(-50%);
     z-index: 5; display: none; color: #fff; font-size: 14px; font-weight: 600;
     padding: 6px 14px; border-radius: 999px; background: rgba(0,0,0,0.55);
     pointer-events: none; white-space: nowrap;
@@ -326,44 +329,67 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-// group the canvas and its HUD into one 900x360 stage that scales as a unit,
-// so HUD/badges sit on the game area (not the screen edges) on any size
+// the HUD (score, badges, buttons) lives in its own layer that covers the screen's safe area
 const stageEl = document.createElement('div');
 stageEl.id = 'stage';
-canvas.parentNode.insertBefore(stageEl, canvas);
-['game','hud','best','points','modeBadge','muteBtn','fsBtn','pauseBtn','fsToast','trackLabel','hint'].forEach(id => {
+canvas.parentNode.insertBefore(stageEl, canvas.nextSibling);
+['hud','best','points','modeBadge','muteBtn','fsBtn','pauseBtn','fsToast','trackLabel','hint'].forEach(id => {
   const el = document.getElementById(id);
   if (el) stageEl.appendChild(el);
 });
 const W = canvas.width, H = canvas.height;
 const GROUND_Y = H - 60;
 const CEILING_Y = 22;
-let stageGeom = { top: 0, height: H };
-let pageColourKey = '';
+const wrapEl = document.getElementById('wrap');
+let pageColourKey = '', viewMidY = 0;
 
-// ---------- Responsive scaling: the game keeps its 900x360 logical space; the
-// whole stage (canvas + HUD) is scaled to fit, and the canvas backing store is
-// re-rendered at the real on-screen pixel density so a 13" iPad stays sharp ----------
-canvas.style.width = W + 'px';
-canvas.style.height = H + 'px';
+// ---------- Fitting any screen shape ----------
+// The game is played in a fixed 900x360 area, scaled up or down to fit the screen. An iPad (4:3) or an
+// iPhone on its side is a different shape, so instead of leaving bars around that area the canvas covers
+// the whole screen and the scene carries on past it: more sky above, more ground below, and the scenery
+// continues under the iPhone's notch. The extra space is only scenery; obstacles and the dog stay in the
+// play area, so the game plays the same on every device.
+// VIEW is the part of the scene on show, in game units (the play area is x 0..900, y 0..360).
+const VIEW = { x0: 0, y0: 0, x1: W, y1: H };
+const VIEW_MAX_W = 1540, VIEW_MAX_H = 700;   // past this (a portrait phone, say) plain colour fills the rest
 function fitCanvasToScreen() {
-  const wrap = document.getElementById('wrap');
-  const cs = getComputedStyle(wrap);
-  const availW = wrap.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
-  const availH = wrap.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
-  const scale = Math.max(0.1, Math.min(availW / W, availH / H));
-  stageEl.style.transform = 'scale(' + scale + ')';
-  // where the stage sits on screen, so the page around it can carry on the scene's colours
-  stageGeom = { top: parseFloat(cs.paddingTop) + (availH - H * scale) / 2, height: H * scale };
+  const cs = getComputedStyle(wrapEl);
+  const pl = parseFloat(cs.paddingLeft) || 0, pr = parseFloat(cs.paddingRight) || 0;
+  const pt = parseFloat(cs.paddingTop) || 0, pb = parseFloat(cs.paddingBottom) || 0;
+  const fullW = wrapEl.clientWidth, fullH = wrapEl.clientHeight;
+  const availW = Math.max(1, fullW - pl - pr), availH = Math.max(1, fullH - pt - pb);
+  // the play area fits inside the safe area (clear of the notch and home bar), centred across and a
+  // little below the middle, so more of the spare height becomes sky than ground
+  const s = Math.max(0.1, Math.min(availW / W, availH / H));
+  const px = pl + (availW - W * s) / 2, py = pt + (availH - H * s) * 0.6;
+  // the canvas covers the whole screen, up to the size limits, in whole CSS pixels
+  let x0 = Math.max(-px / s, W / 2 - VIEW_MAX_W / 2), x1 = Math.min((fullW - px) / s, W / 2 + VIEW_MAX_W / 2);
+  let y0 = Math.max(-py / s, -(VIEW_MAX_H - H) * 0.6), y1 = Math.min((fullH - py) / s, H + (VIEW_MAX_H - H) * 0.4);
+  const cl = Math.floor(px + x0 * s), ct = Math.floor(py + y0 * s);
+  const cw = Math.ceil(px + x1 * s) - cl, chh = Math.ceil(py + y1 * s) - ct;
+  VIEW.x0 = (cl - px) / s; VIEW.y0 = (ct - py) / s;
+  VIEW.x1 = VIEW.x0 + cw / s; VIEW.y1 = VIEW.y0 + chh / s;
+  canvas.style.left = cl + 'px'; canvas.style.top = ct + 'px';
+  canvas.style.width = cw + 'px'; canvas.style.height = chh + 'px';
+  viewMidY = ct + chh / 2;
   pageColourKey = '';
-  const res = Math.max(1, Math.min(scale * (window.devicePixelRatio || 1), 2.25));
-  const cw = Math.round(W * res), ch = Math.round(H * res);
-  if (canvas.width !== cw || canvas.height !== ch) {
-    canvas.width = cw;
-    canvas.height = ch;
+  // sharp on a Retina screen, but capped so a big iPad doesn't draw more pixels than it needs
+  const vw = VIEW.x1 - VIEW.x0, vh = VIEW.y1 - VIEW.y0;
+  const res = Math.max(1, Math.min(s * (window.devicePixelRatio || 1), 2.25, Math.sqrt(3.2e6 / (vw * vh))));
+  const bw = Math.max(1, Math.round(vw * res)), bh = Math.max(1, Math.round(vh * res));
+  if (canvas.width !== bw || canvas.height !== bh) {
+    canvas.width = bw;
+    canvas.height = bh;
   }
-  ctx.setTransform(cw / W, 0, 0, ch / H, 0, 0);
+  const kx = bw / vw, ky = bh / vh;
+  ctx.setTransform(kx, 0, 0, ky, -VIEW.x0 * kx, -VIEW.y0 * ky);
+  // HUD layer: the safe area, in game units
+  stageEl.style.left = pl + 'px'; stageEl.style.top = pt + 'px';
+  stageEl.style.width = (availW / s) + 'px'; stageEl.style.height = (availH / s) + 'px';
+  stageEl.style.transform = 'scale(' + s + ')';
 }
+// a height in the sky, spread out to use the extra sky on a taller screen (unchanged on a wide one)
+function skyY(y) { return y + VIEW.y0 * 0.6 * (1 - y / GROUND_Y); }
 fitCanvasToScreen();
 window.addEventListener('resize', fitCanvasToScreen);
 window.addEventListener('orientationchange', () => setTimeout(fitCanvasToScreen, 50));
@@ -1675,22 +1701,22 @@ const _hash = (n) => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; retur
 function drawThemedScene() {
   const L = LEVEL, pal = levelPalette(L), dh = currentHue();
   if (L.orb) {
-    const o = L.orb, ox = o.x * W, gr = Math.min(o.r * 3, o.y);   // glow stays inside the top edge
-    const g = ctx.createRadialGradient(ox, o.y, 0, ox, o.y, gr);
+    const o = L.orb, ox = o.x * W, oy = skyY(o.y), gr = Math.min(o.r * 3, oy - VIEW.y0);   // glow stays inside the top edge
+    const g = ctx.createRadialGradient(ox, oy, 0, ox, oy, gr);
     g.addColorStop(0, o.c); g.addColorStop(1, 'rgba(255,255,255,0)');
-    ctx.globalAlpha = .5; ctx.fillStyle = g; ctx.beginPath(); ctx.arc(ox, o.y, gr, 0, 6.3); ctx.fill();
-    ctx.globalAlpha = 1; ctx.fillStyle = o.c; ctx.beginPath(); ctx.arc(ox, o.y, o.r, 0, 6.3); ctx.fill();
+    ctx.globalAlpha = .5; ctx.fillStyle = g; ctx.beginPath(); ctx.arc(ox, oy, gr, 0, 6.3); ctx.fill();
+    ctx.globalAlpha = 1; ctx.fillStyle = o.c; ctx.beginPath(); ctx.arc(ox, oy, o.r, 0, 6.3); ctx.fill();
   }
   L.layers.forEach((ly, li) => {
     const col = hslStr(pal.layers[li], dh);
     ctx.fillStyle = col;
     const N = ly.s === 'clouds' ? 5 : ly.s === 'towers' ? 9 : 8, sp = W / N, sw = ly.w || 1;
-    if (ly.s !== 'clouds' && ly.s !== 'trees' && ly.s !== 'cactus' && ly.s !== 'weed' && ly.s !== 'tomb') ctx.fillRect(0, ly.b, W, GROUND_Y - ly.b);
-    for (let i = -1; i < 2; i++) {
+    if (ly.s !== 'clouds' && ly.s !== 'trees' && ly.s !== 'cactus' && ly.s !== 'weed' && ly.s !== 'tomb') ctx.fillRect(VIEW.x0 - 12, ly.b, VIEW.x1 - VIEW.x0 + 24, GROUND_Y - ly.b);
+    for (let i = -1; i < 3; i++) {
       const base = ((bgOffset * ly.m) % W) + i * W;
       for (let k = 0; k < N; k++) {
         const r = _hash(li * 50 + k), r2 = _hash(li * 90 + k + 7), cx = base + k * sp + sp / 2;
-        if (cx < -140 || cx > W + 140) continue;
+        if (cx < VIEW.x0 - 140 || cx > VIEW.x1 + 140) continue;
         const ht = ly.h * (0.55 + 0.45 * r), w = sp * (0.9 + r2 * 0.5) * sw;
         ctx.beginPath();
         switch (ly.s) {
@@ -1717,13 +1743,16 @@ function drawThemedScene() {
   const f = L.fx;
   if (f) {
     ctx.fillStyle = f.c; ctx.strokeStyle = f.c;
-    for (let i = 0; i < f.n; i++) {
+    // spread over the whole view, with more of them when there's more sky to fill
+    const vw = VIEW.x1 - VIEW.x0, vh = H - VIEW.y0, n = Math.round(f.n * (vw * vh) / (W * H));
+    for (let i = 0; i < n; i++) {
       const hx = _hash(i * 3.1), hy = _hash(i * 7.7), dir = f.t === 'rise' ? -1 : 1;
-      let x = (hx * W + frame * f.vx * (f.t === 'drift' ? 1 : .5)) % W, y;
-      if (x < 0) x += W;
-      if (f.t === 'float') { y = hy * (H - 70) + Math.sin(frame * .03 + i) * 16; x += Math.cos(frame * .02 + i) * 10; }
-      else if (f.t === 'drift') y = hy * (H - 80);
-      else { y = (hy * H + dir * frame * f.vy) % H; if (y < 0) y += H; }
+      let x = (hx * vw + frame * f.vx * (f.t === 'drift' ? 1 : .5)) % vw, y;
+      if (x < 0) x += vw;
+      x += VIEW.x0;
+      if (f.t === 'float') { y = skyY(hy * (H - 70)) + Math.sin(frame * .03 + i) * 16; x += Math.cos(frame * .02 + i) * 10; }
+      else if (f.t === 'drift') y = skyY(hy * (H - 80));
+      else { y = (hy * vh + dir * frame * f.vy) % vh; if (y < 0) y += vh; y += VIEW.y0; }
       if (y > GROUND_Y) continue;
       ctx.globalAlpha = f.t === 'float' ? .5 + .5 * Math.sin(frame * .06 + i) : 1;
       if (f.t === 'rain') { ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + f.vx * 1.5, y - 10); ctx.stroke(); }
@@ -2641,9 +2670,11 @@ window.addEventListener('pointerup', releasePointer);
 window.addEventListener('pointercancel', releasePointer);
 
 // ---------- Drawing ----------
-const stars = Array.from({ length: 70 }, () => ({
-  x: Math.random() * W,
-  y: Math.random() * (H - 150),
+// star positions are fractions of the sky, so they spread over whatever sky the screen shows;
+// 70 fill the plain 900-wide sky, and a taller iPad sky gets more
+const stars = Array.from({ length: 180 }, () => ({
+  fx: Math.random(),
+  fy: Math.random(),
   r: Math.random() * 1.5 + 0.4,
   phase: Math.random() * Math.PI * 2
 }));
@@ -2669,10 +2700,10 @@ const machineObjects = [
 ];
 
 function parallaxObjX(obj) {
-  const span = W + 300;
+  const span = VIEW.x1 - VIEW.x0 + 300;
   let x = (obj.xFrac * span + bgOffset * obj.mult) % span;
-  if (x < -150) x += span;
-  return x - 150;
+  if (x < 0) x += span;
+  return VIEW.x0 - 150 + x;
 }
 
 function drawPlanet(x, y, r, color, ring) {
@@ -2755,10 +2786,10 @@ function drawRocket(x, y, s) {
 
 function drawSpaceScene() {
   for (const obj of spaceObjects) {
-    const x = parallaxObjX(obj);
-    if (obj.type === 'planet') drawPlanet(x, obj.y, obj.r, obj.color, obj.ring);
-    else if (obj.type === 'ship') drawSpaceship(x, obj.y, obj.size);
-    else if (obj.type === 'rocket') drawRocket(x, obj.y, obj.size);
+    const x = parallaxObjX(obj), y = skyY(obj.y);
+    if (obj.type === 'planet') drawPlanet(x, y, obj.r, obj.color, obj.ring);
+    else if (obj.type === 'ship') drawSpaceship(x, y, obj.size);
+    else if (obj.type === 'rocket') drawRocket(x, y, obj.size);
   }
 }
 
@@ -2811,9 +2842,9 @@ function drawPipeDeco(x, y, w, h, color, vertical) {
 
 function drawMachineScene() {
   for (const obj of machineObjects) {
-    const x = parallaxObjX(obj);
-    if (obj.type === 'gear') drawGear(x, obj.y, obj.r, obj.teeth, obj.color, frame * 0.015 * obj.dir);
-    else if (obj.type === 'pipe') drawPipeDeco(x, obj.y, obj.w, obj.h, obj.color, obj.vertical);
+    const x = parallaxObjX(obj), y = skyY(obj.y);
+    if (obj.type === 'gear') drawGear(x, y, obj.r, obj.teeth, obj.color, frame * 0.015 * obj.dir);
+    else if (obj.type === 'pipe') drawPipeDeco(x, y, obj.w, obj.h, obj.color, obj.vertical);
   }
 }
 
@@ -2825,7 +2856,7 @@ function drawMixedScene() {
   ctx.save();
   ctx.globalAlpha = 0.22;
   ctx.fillStyle = LEVELS[0].mountains[1];
-  for (let i = -1; i < 2; i++) drawMountainRow(((bgOffset * 0.35) % W) + i * W, H - 140, 70, 6);
+  for (let i = -1; i < 3; i++) drawMountainRow(((bgOffset * 0.35) % W) + i * W, H - 140, 70, 6);
   ctx.restore();
 
   ctx.save();
@@ -2834,12 +2865,12 @@ function drawMixedScene() {
   ctx.restore();
 
   // soft nebula glow behind the planets
-  const nx = parallaxObjX({ xFrac: chaosNebula.x1Frac, mult: 0.15 });
-  const glow = ctx.createRadialGradient(nx, chaosNebula.y1, 0, nx, chaosNebula.y1, 140);
+  const nx = parallaxObjX({ xFrac: chaosNebula.x1Frac, mult: 0.15 }), ny = skyY(chaosNebula.y1);
+  const glow = ctx.createRadialGradient(nx, ny, 0, nx, ny, 140);
   glow.addColorStop(0, 'rgba(255,93,158,0.18)');
   glow.addColorStop(1, 'rgba(255,93,158,0)');
   ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, W, H - 100);
+  ctx.fillRect(VIEW.x0, VIEW.y0, VIEW.x1 - VIEW.x0, H - 100 - VIEW.y0);
 
   ctx.save();
   ctx.globalAlpha = 0.95;
@@ -2899,6 +2930,9 @@ function levelPalette(L) {
 // hue offset (degrees) applied to the sky, scenery and ground; eases to its new value after a portal
 let hueShift = { from: 0, to: 0, t: 1 };
 let portalFlash = null;
+// how far the ceiling surface has slid in (0..1); see drawCeiling
+const CEILING_MODES = { ship: 1, drone: 1, spider: 1, flappy: 1, balloon: 1 };
+let ceilingShow = 0;
 function currentHue() {
   const t = hueShift.t, e = t * t * (3 - 2 * t);
   return hueShift.from + (hueShift.to - hueShift.from) * e;
@@ -2915,17 +2949,23 @@ function shiftColours(flashColor) {
 function resetColours() {
   hueShift = { from: 0, to: 0, t: 1 };
   portalFlash = null;
+  ceilingShow = 0;
 }
 function tickColours() {
   if (hueShift.t < 1) hueShift.t = Math.min(1, hueShift.t + 1 / 45);
   if (portalFlash && --portalFlash.life <= 0) portalFlash = null;
+  tickCeiling();
 }
 function drawPortalFlash() {
   if (!portalFlash) return;
   ctx.globalAlpha = 0.28 * (portalFlash.life / portalFlash.maxLife);
   ctx.fillStyle = portalFlash.color;
-  ctx.fillRect(0, 0, W, H);
+  fillView();
   ctx.globalAlpha = 1;
+}
+// fill everything on screen (with a margin, so the screen shake never shows an edge)
+function fillView() {
+  ctx.fillRect(VIEW.x0 - 12, VIEW.y0 - 12, VIEW.x1 - VIEW.x0 + 24, VIEW.y1 - VIEW.y0 + 24);
 }
 
 // 1 on each beat of the music, fading to 0 before the next one (0 while the music isn't running)
@@ -2937,76 +2977,62 @@ function beatPulse() {
   return Math.exp(-((t / g.beat) % 1) * 5);
 }
 
+// the sky's colours are spread from the top of the screen down to the ground, however tall the screen is
 function drawSky(pal, dh) {
-  const g = ctx.createLinearGradient(0, 0, 0, H);
+  const g = ctx.createLinearGradient(0, VIEW.y0, 0, H);
   for (const st of pal.sky) g.addColorStop(st.at, hslStr(st.c, dh));
   ctx.fillStyle = g;
-  ctx.fillRect(0, 0, W, GROUND_Y + 2);
+  ctx.fillRect(VIEW.x0 - 12, VIEW.y0 - 12, VIEW.x1 - VIEW.x0 + 24, GROUND_Y + 14 - VIEW.y0);
 }
 
-// Paint the screen around the game (the bands above/below it on an iPad, or beside it on a wide
-// screen) in the scene's own sky and ground colours, so the colour fills the whole display.
-// Only touches the page style when the colours or the layout actually change.
-const wrapEl = document.getElementById('wrap');
-function skyColourAt(pal, at) {
-  const st = pal.sky;
-  if (at <= st[0].at) return st[0].c;
-  for (let i = 1; i < st.length; i++) {
-    if (at <= st[i].at) {
-      const a = st[i - 1], b = st[i], t = (at - a.at) / Math.max(1e-6, b.at - a.at);
-      let dh = b.c.h - a.c.h;
-      if (dh > 180) dh -= 360; else if (dh < -180) dh += 360;
-      return { h: a.c.h + dh * t, s: a.c.s + (b.c.s - a.c.s) * t, l: a.c.l + (b.c.l - a.c.l) * t, a: 1 };
-    }
-  }
-  return st[st.length - 1].c;
-}
 function groundColours(pal) {
   const gc = pal.ground;
   return [{ h: gc.h, s: gc.s, l: gc.l + 8, a: 1 }, { h: gc.h, s: gc.s, l: Math.max(5, gc.l - 9), a: 1 }];
 }
+// On a screen too tall or too wide for the scene (a phone held upright), the page beyond the canvas
+// carries on the colour of the sky at the top and the ground at the bottom.
+// Only touches the page style when the colours or the layout actually change.
 function syncPageColours(pal, dh) {
-  const key = LEVEL.id + '|' + dh.toFixed(1) + '|' + stageGeom.top.toFixed(0) + '|' + stageGeom.height.toFixed(0);
+  const top = hslStr(pal.sky[0].c, dh), bottom = hslStr(groundColours(pal)[1], dh);
+  const key = top + '|' + bottom + '|' + viewMidY.toFixed(0);
   if (key === pageColourKey) return;
   pageColourKey = key;
-  const k = stageGeom.height / H, px = (y) => (stageGeom.top + y * k).toFixed(1) + 'px';
-  const stops = [hslStr(pal.sky[0].c, dh) + ' 0px'];
-  for (const st of pal.sky) if (st.at * H < GROUND_Y) stops.push(hslStr(st.c, dh) + ' ' + px(st.at * H));
-  stops.push(hslStr(skyColourAt(pal, GROUND_Y / H), dh) + ' ' + px(GROUND_Y));
-  const [gTop, gBottom] = groundColours(pal);
-  stops.push(hslStr(gTop, dh) + ' ' + px(GROUND_Y), hslStr(gBottom, dh) + ' ' + px(H), hslStr(gBottom, dh) + ' 100%');
-  wrapEl.style.background = 'linear-gradient(180deg, ' + stops.join(', ') + ')';
+  const mid = viewMidY.toFixed(0) + 'px';
+  wrapEl.style.background = `linear-gradient(180deg, ${top} 0px, ${top} ${mid}, ${bottom} ${mid}, ${bottom} 100%)`;
 }
 
 function drawGround(pal, dh, pulse) {
-  const ac = pal.accent;
+  const ac = pal.accent, gx = VIEW.x0 - 12, gw = VIEW.x1 - VIEW.x0 + 24, gBottomY = VIEW.y1 + 12;
   // a soft glow rising off the floor that throbs with the beat
   const glow = ctx.createLinearGradient(0, GROUND_Y - 80, 0, GROUND_Y);
   glow.addColorStop(0, hslStr(ac, dh, 0));
   glow.addColorStop(1, hslStr(ac, dh, 0.12 + 0.18 * pulse));
   ctx.fillStyle = glow;
-  ctx.fillRect(0, GROUND_Y - 80, W, 80);
+  ctx.fillRect(gx, GROUND_Y - 80, gw, 80);
 
+  // the ground darkens towards the bottom of the screen
   const [gTop, gBottom] = groundColours(pal);
-  const fill = ctx.createLinearGradient(0, GROUND_Y, 0, H);
+  const fill = ctx.createLinearGradient(0, GROUND_Y, 0, Math.max(H, VIEW.y1));
   fill.addColorStop(0, hslStr(gTop, dh));
   fill.addColorStop(1, hslStr(gBottom, dh));
   ctx.fillStyle = fill;
-  ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+  ctx.fillRect(gx, GROUND_Y, gw, gBottomY - GROUND_Y);
 
-  // brick-style tiles scrolling with the floor
+  // brick-style tiles scrolling with the floor, fading out row by row on a taller screen
   groundOffset -= speed * renderFrac;
   if (groundOffset < -40) groundOffset += 40;
-  ctx.fillStyle = 'rgba(255,255,255,0.09)';
-  for (let x = groundOffset; x < W; x += 40) ctx.fillRect(x + 2, GROUND_Y + 9, 36, 21);
-  ctx.fillStyle = 'rgba(255,255,255,0.05)';
-  for (let x = groundOffset - 20; x < W; x += 40) ctx.fillRect(x + 2, GROUND_Y + 34, 36, 21);
+  const firstX = groundOffset - Math.ceil((groundOffset - gx) / 40) * 40;
+  for (let row = 0, y = GROUND_Y + 9; y < gBottomY; row++, y += 25) {
+    const a = row === 0 ? 0.09 : Math.max(0.02, 0.05 - (row - 1) * 0.006);
+    ctx.fillStyle = 'rgba(255,255,255,' + a + ')';
+    for (let x = firstX - (row % 2) * 20; x < gx + gw; x += 40) ctx.fillRect(x + 2, y, 36, 21);
+  }
 
   // glowing edge of the floor
   ctx.fillStyle = hslStr(ac, dh, 0.22 + 0.3 * pulse);
-  ctx.fillRect(0, GROUND_Y - 4, W, 10);
+  ctx.fillRect(gx, GROUND_Y - 4, gw, 10);
   ctx.fillStyle = hslStr({ h: ac.h, s: ac.s, l: Math.min(92, ac.l + 18), a: 1 }, dh);
-  ctx.fillRect(0, GROUND_Y, W, 3);
+  ctx.fillRect(gx, GROUND_Y, gw, 3);
 }
 
 function drawBackground() {
@@ -3014,22 +3040,25 @@ function drawBackground() {
   drawSky(pal, dh);
   syncPageColours(pal, dh);
 
-  // twinkling stars
-  ctx.save();
-  for (const s of stars) {
-    const tw = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(frame * 0.02 + s.phase));
-    ctx.globalAlpha = LEVEL.noStars ? 0 : tw;
+  // twinkling stars, spread across the sky above the scenery
+  if (!LEVEL.noStars) {
+    const sx = VIEW.x0, sw = VIEW.x1 - VIEW.x0, sy = VIEW.y0, sh = (H - 150) - VIEW.y0;
+    const n = Math.min(stars.length, Math.round(70 * (sw * sh) / (W * (H - 150))));
+    ctx.save();
     ctx.fillStyle = '#fff';
-    ctx.beginPath();
-    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
-    ctx.fill();
+    for (let i = 0; i < n; i++) {
+      const s = stars[i];
+      ctx.globalAlpha = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(frame * 0.02 + s.phase));
+      ctx.beginPath();
+      ctx.arc(sx + s.fx * sw, sy + s.fy * sh, s.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
   }
-  ctx.globalAlpha = 1;
-  ctx.restore();
 
   // soft glowing moon (skipped on special-themed levels — their own scenery takes its place)
   if (!LEVEL.special) {
-    const moonX = W * 0.8, moonY = 64, moonR = 24, glowR = moonY;   // glow stays inside the top edge
+    const moonX = W * 0.8, moonY = skyY(64), moonR = 24, glowR = Math.min(64, moonY - VIEW.y0);   // glow stays inside the top edge
     const glow = ctx.createRadialGradient(moonX, moonY, 0, moonX, moonY, glowR);
     glow.addColorStop(0, 'rgba(255,244,214,0.6)');
     glow.addColorStop(1, 'rgba(255,244,214,0)');
@@ -3067,7 +3096,7 @@ function drawBackground() {
     ];
     for (const layer of layers) {
       ctx.fillStyle = layer.color;
-      for (let i = -1; i < 2; i++) {
+      for (let i = -1; i < 3; i++) {
         drawMountainRow(((bgOffset * layer.mult) % W) + i * W, layer.baseY, layer.height, layer.count, layer.seed);
       }
     }
@@ -3075,17 +3104,35 @@ function drawBackground() {
   ctx.restore();
 
   drawGround(pal, dh, pulse);
+  drawCeiling(pal, dh, pulse);
+}
 
-  if (running || gameOver) {
-    if (mode === 'ship' || mode === 'drone') {
-      ctx.fillStyle = 'rgba(58,209,255,0.55)';
-      ctx.fillRect(0, CEILING_Y - 4, W, 4);
-    } else if (mode === 'flappy' || mode === 'balloon') {
-      // in flappy/balloon the ceiling is deadly, so show it in red
-      ctx.fillStyle = 'rgba(255,90,110,0.6)';
-      ctx.fillRect(0, CEILING_Y - 4, W, 4);
-    }
-  }
+// The flying, flapping and flipping forms are boxed in by a ceiling as well as the floor. With open sky
+// above it on a taller screen, it's drawn as a solid surface that slides in when one of those forms starts.
+function tickCeiling() {
+  const target = (running || gameOver) && CEILING_MODES[mode] ? 1 : 0;
+  ceilingShow += (target - ceilingShow) * 0.15;
+  if (Math.abs(target - ceilingShow) < 0.01) ceilingShow = target;
+}
+function drawCeiling(pal, dh, pulse) {
+  if (ceilingShow <= 0 || !(running || gameOver)) return;
+  const k = ceilingShow, th = 40, x = VIEW.x0 - 12, w = VIEW.x1 - VIEW.x0 + 24;
+  const bottom = CEILING_Y - (1 - k) * th * 0.5, top = bottom - th;
+  const [gTop, gBottom] = groundColours(pal);
+  const fill = ctx.createLinearGradient(0, top, 0, bottom);
+  fill.addColorStop(0, hslStr(gBottom, dh, 0));
+  fill.addColorStop(0.35, hslStr(gBottom, dh, 0.92 * k));
+  fill.addColorStop(1, hslStr(gTop, dh, 0.95 * k));
+  ctx.fillStyle = fill;
+  ctx.fillRect(x, top, w, th);
+  ctx.fillStyle = 'rgba(255,255,255,' + (0.07 * k) + ')';
+  const firstX = groundOffset - Math.ceil((groundOffset - x) / 40) * 40;
+  for (let bx = firstX - 20; bx < x + w; bx += 40) ctx.fillRect(bx + 2, bottom - 27, 36, 21);
+  // the edge you fly along: blue for ship/drone, red where touching it is deadly (flappy/balloon)
+  const a = k * (0.75 + 0.25 * pulse);
+  ctx.fillStyle = mode === 'flappy' || mode === 'balloon' ? 'rgba(255,90,110,' + a + ')'
+    : mode === 'spider' ? hslStr(pal.accent, dh, a) : 'rgba(58,209,255,' + a + ')';
+  ctx.fillRect(x, bottom - 4, w, 4);
 }
 
 // a jagged mountain range one screen wide; it repeats seamlessly, and `seed` gives each layer its own shape
@@ -3972,7 +4019,7 @@ function tickEffects() {
 function drawFlash() {
   if (flashTimer > 0) {
     ctx.fillStyle = `rgba(255,80,80,${flashTimer / 20})`;
-    ctx.fillRect(0, 0, W, H);
+    fillView();
     flashTimer--;
   }
 }
@@ -4050,7 +4097,7 @@ function update() {
   collectStar();
   collectBalloons();
   for (const o of obstacles) o.x -= speed;
-  obstacles = obstacles.filter(o => o.x + o.w > -20 && !((o.type === 'coin' || o.type === 'balloon' || o.type === 'star') && o.collected));
+  obstacles = obstacles.filter(o => o.x + o.w > VIEW.x0 - 20 && !((o.type === 'coin' || o.type === 'balloon' || o.type === 'star') && o.collected));
   nextObstacleX -= speed;
   ensureObstacles();
   tickEffects();
@@ -4081,7 +4128,10 @@ function update() {
 }
 
 function renderScene() {
-  ctx.clearRect(0, 0, W, H);
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.restore();
   const shaking = shakeTimer > 0;
   if (shaking) {
     const m = shakeTimer * 0.5;
