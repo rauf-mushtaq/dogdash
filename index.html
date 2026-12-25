@@ -305,7 +305,7 @@
   <button id="fsBtn" class="hudBtn" aria-label="Full screen">⛶</button>
   <button id="pauseBtn" class="hudBtn" aria-label="Pause">❚❚</button>
   <div id="fsToast"></div>
-  <div id="trackLabel">🎵 Lily Pad Hop</div>
+  <div id="trackLabel"></div>
   <div id="hint">TAP or SPACE to jump / flap / flip &nbsp;•&nbsp; HOLD to fly &nbsp;•&nbsp; ESC to pause</div>
   <div id="overlay"></div>
   <div id="shopOverlay">
@@ -318,7 +318,6 @@
   </div>
 </div>
 
-<script src="audio-data.js"></script>
 <script>
 // Offline support: when hosted (http/https), sw.js keeps a copy of the game so it still opens with no
 // connection after the first visit. It fetches fresh files first, so updates show up straight away.
@@ -601,828 +600,167 @@ function closeShop() {
 }
 document.getElementById('closeShopBtn').addEventListener('click', closeShop);
 
-// ---------- Audio (fully synthesized — no external files) ----------
 const muteBtn = document.getElementById('muteBtn');
 
+// ---------- Music ----------
+// Every level has its own song: free CC0 tracks from OpenGameArt (credited in the README), stored in
+// music/<level id>.mp3. A song is only downloaded when its level is picked, then it plays its intro once and
+// loops between loopStart and loopEnd. The files are prepared so that seam is seamless and on the beat.
+// loop = [start, end] in samples at 44.1 kHz (exact: the seam is baked into the file to the sample).
+const MUSIC_VERSION = 1;   // bump when a song file is replaced, so phones fetch the new one instead of their cached copy
+const songUrl = (id) => 'music/' + id + '.mp3?v=' + MUSIC_VERSION;
+const TRACKS = {
+  classic:    { title: 'Level 1', by: 'Juhani Junkala', loop: [76288, 3350848] },
+  frogfields: { title: 'Mercury', by: 'SketchyLogic', loop: [44100, 1821636] },
+  fencing:    { title: 'Simulation Unknown', by: 'tricksntraps', loop: [839680, 2956480] },
+  chaosmix:   { title: 'Boss Fight', by: 'Juhani Junkala', loop: [44100, 3206916] },
+  candy:      { title: 'Talking Cute', by: 'Pro Sensory', loop: [370176, 3662016] },
+  ocean:      { title: 'Underwater', by: 'Cleyton Kauffman', loop: [771072, 4234560] },
+  desert:     { title: 'Caravan', by: 'yd', loop: [875008, 4051072] },
+  arctic:     { title: 'Snowfall', by: 'Kistol', loop: [44100, 2227140] },
+  volcano:    { title: 'Level 3', by: 'Juhani Junkala', loop: [90624, 3702144] },
+  haunted:    { title: 'The 9th Circle', by: 'Joth', loop: [75776, 3838784] },
+  jungle:     { title: 'Enchanted Tiki 86', by: 'cynicmusic', loop: [512511, 3832575] },
+  neon:       { title: 'Cyberpunk Moonlight Sonata', by: 'Joth', loop: [124928, 2477888] },
+  sky:        { title: 'Stage 2', by: 'Juhani Junkala', loop: [44100, 2518020] },
+  crystal:    { title: 'Level 2', by: 'Juhani Junkala', loop: [91136, 3300608] },
+};
+
+for (const T of Object.values(TRACKS)) { T.loopStart = T.loop[0] / 44100; T.loopEnd = T.loop[1] / 44100; }
+
 const AudioEngine = (() => {
-  let ctx, master, musicGain, echo, muted = localStorage.getItem('dogdash_muted') === '1', started = false;
-  let nextStepTime = 0;
-  let step = 0;
-  let bpm = 140;
-  const THEME_BPM = { chaos: 172, frog: 161.15 };
-  const stepDur = () => 60 / bpm / 4; // 16th notes
-  const scheduleAheadTime = 0.15;
-  const lookaheadMs = 40;
-  let timerId = null;
-
-  // one chord per bar (16 steps), 4-bar loop — gives the melody room to breathe
-  // instead of the harmony flipping every beat
-  const chordDefs = [
-    { root: 220.00, notes: [220.00, 261.63, 329.63] },  // A minor
-    { root: 174.61, notes: [174.61, 220.00, 261.63] },  // F major
-    { root: 130.81, notes: [261.63, 329.63, 392.00] },  // C major
-    { root: 196.00, notes: [196.00, 246.94, 293.66] },  // G major
-  ];
-
-  // hand-written 4-bar (64 sixteenth-step) melodic riff over the progression above —
-  // rests are null. This is the actual tune, not just chord stabs.
-  const MELODY = [
-    440.00, null, 523.25, null, 659.25, null, 523.25, null,
-    440.00, null, 659.25, null, 783.99, null, 659.25, null,
-    349.23, null, 440.00, null, 523.25, null, 440.00, null,
-    349.23, null, 523.25, null, 587.33, null, 523.25, null,
-    523.25, null, 659.25, null, 783.99, null, 659.25, null,
-    523.25, null, 783.99, null, 880.00, null, 783.99, null,
-    392.00, null, 493.88, null, 587.33, null, 493.88, null,
-    392.00, null, 587.33, null, 659.25, null, 587.33, null,
-  ];
-
-  // a second, distinct original track for the space level — same rhythm section,
-  // but a cooler/sparser suspended progression and a slow, airy bell melody
-  const spaceChordDefs = [
-    { root: 293.66, notes: [293.66, 349.23, 440.00] },  // D minor
-    { root: 233.08, notes: [233.08, 293.66, 349.23] },  // Bb major
-    { root: 174.61, notes: [174.61, 220.00, 261.63] },  // F major
-    { root: 196.00, notes: [196.00, 246.94, 349.23] },  // G major (sus-ish)
-  ];
-  const spaceMelody = new Array(64).fill(null);
-  [[0, 587.33], [8, 698.46], [16, 880.00], [24, 698.46],
-   [32, 466.16], [40, 587.33], [48, 392.00], [56, 493.88]]
-    .forEach(([i, f]) => { spaceMelody[i] = f; });
-
-  let currentTheme = 'default';
-  let trackEpoch = 0, frogStartTime = null;
-
-  function bell(t, freq) {
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
-    o.type = 'sine';
-    o.frequency.value = freq;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(0.15, t + 0.06);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 1.1);
-    o.connect(g); g.connect(musicGain);
-    o.start(t); o.stop(t + 1.2);
-  }
-
-  function kick(t) {
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
-    o.type = 'sine';
-    o.frequency.setValueAtTime(150, t);
-    o.frequency.exponentialRampToValueAtTime(46, t + 0.11);
-    g.gain.setValueAtTime(0.85, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
-    o.connect(g); g.connect(musicGain);
-    o.start(t); o.stop(t + 0.18);
-  }
-
-  function clap(t) {
-    const size = Math.floor(ctx.sampleRate * 0.18);
-    const buffer = ctx.createBuffer(1, size, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < size; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / size);
-    const noise = ctx.createBufferSource();
-    noise.buffer = buffer;
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass'; bp.frequency.value = 1500; bp.Q.value = 0.7;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.3, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
-    noise.connect(bp); bp.connect(g); g.connect(musicGain);
-    noise.start(t); noise.stop(t + 0.18);
-  }
-
-  function hat(t, open) {
-    const size = ctx.sampleRate * (open ? 0.12 : 0.045);
-    const buffer = ctx.createBuffer(1, size, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < size; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / size);
-    const noise = ctx.createBufferSource();
-    noise.buffer = buffer;
-    const hp = ctx.createBiquadFilter();
-    hp.type = 'highpass'; hp.frequency.value = 7500;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(open ? 0.2 : 0.11, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + (open ? 0.12 : 0.045));
-    noise.connect(hp); hp.connect(g); g.connect(musicGain);
-    noise.start(t); noise.stop(t + (open ? 0.13 : 0.05));
-  }
-
-  function bass(t, freq) {
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
-    o.type = 'sawtooth';
-    o.frequency.value = freq;
-    const f = ctx.createBiquadFilter();
-    f.type = 'lowpass'; f.frequency.value = 850;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.2, t + 0.015);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
-    o.connect(f); f.connect(g); g.connect(musicGain);
-    o.start(t); o.stop(t + 0.22);
-  }
-
-  function pad(t, notes) {
-    const dur = stepDur() * 16;
-    notes.forEach(freq => {
-      const o = ctx.createOscillator();
-      const g = ctx.createGain();
-      o.type = 'triangle';
-      o.frequency.value = freq;
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(0.045, t + 0.5);
-      g.gain.linearRampToValueAtTime(0.0001, t + dur - 0.05);
-      o.connect(g); g.connect(musicGain);
-      o.start(t); o.stop(t + dur);
-    });
-  }
-
-  function pluck(t, freq) {
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
-    o.type = 'square';
-    o.frequency.value = freq;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.13, t + 0.008);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
-    o.connect(g); g.connect(musicGain);
-    o.start(t); o.stop(t + 0.17);
-  }
-
-
-  // ---------- 10 original tracks for the themed levels (one per level) ----------
-  // prog: [semitone from root, isMinor]; drum: four | soft | half | break; bass: root | pulse | sparse
-  const THEMES = {
-    candy:   { name: 'Sugar Hop',      bpm: 168, root: 49, scale: [0,2,4,7,9],       prog: [[0,0],[7,0],[9,1],[5,0]],  vol: .09, len: .13, dens: .75, drum: 'break', bass: 'pulse',  echo: 1, arp: 1, band: { lead: 'z25', arp: 'p12', hm: 'fmb',  pad: 'cpad', bs: 'octb', pc: ['dtick'] } },
-    ocean:   { name: 'Echo Pools',     bpm: 76,  root: 56, scale: [0,3,5,7,10],       prog: [[0,1],[8,0],[3,0],[10,0]],  vol: .2,  len: .5,  dens: .4,  drum: 'soft',  bass: 'sparse', echo: 1, arp: 1, band: { lead: 'fmb', arp: 'p12', hm: 'p50',  pad: 'cpad', bs: 'trib', pc: [] } },
-    desert:  { name: 'Dust Bounce',    bpm: 144, root: 52, scale: [0,1,4,5,7,8,10],   prog: [[0,1],[1,0],[0,1],[10,0]],  vol: .09, len: .2,  dens: .55, drum: 'half',  bass: 'pulse',  echo: 1, arp: 1, band: { lead: 'v12', arp: 'p25', hm: null,   pad: 'cpad', bs: 'octb', pc: ['dtom'] } },
-    arctic:  { name: 'Snowfall Save',  bpm: 100, root: 54, scale: [0,3,5,7,10],       prog: [[0,1],[8,0],[3,0],[10,0]],  vol: .2,  len: .35, dens: .5,  drum: 'soft',  bass: 'sparse', echo: 1, arp: 1, band: { lead: 'fmb', arp: 'p12', hm: 'fme',  pad: 'cpad', bs: 'trib', pc: ['dtick'] } },
-    volcano: { name: 'Hot Hot Beats',  bpm: 164, root: 49, scale: [0,1,3,5,7,8,10],   prog: [[0,1],[1,0],[0,1],[7,1]],   vol: .1,  len: .12, dens: .65, drum: 'break', bass: 'pulse',  echo: 1,        band: { lead: 'z25', arp: null,  hm: 'saw2', pad: 'cpad', bs: 'sawb', pc: ['dtom'] } },
-    haunted: { name: 'Spooky Square',  bpm: 112, root: 47, scale: [0,2,3,5,7,8,11],   prog: [[0,1],[5,1],[7,0],[0,1]],   vol: .09, len: .22, dens: .35, drum: 'soft',  bass: 'sparse', echo: 1, arp: 1, band: { lead: 'p12', arp: 'fmb', hm: null,   pad: 'cpad', bs: 'trib', pc: ['dtick'] } },
-    jungle:  { name: 'Chiptune Safari',bpm: 156, root: 50, scale: [0,2,4,5,7,9,10],   prog: [[0,0],[10,0],[5,0],[0,0]],  vol: .1,  len: .14, dens: .7,  drum: 'break', bass: 'pulse',  echo: 1, arp: 1, band: { lead: 'p50', arp: 'p25', hm: 'fme',  pad: 'cpad', bs: 'octb', pc: ['dtom', 'dtick'] } },
-    neon:    { name: 'Pixel Drive',    bpm: 128, root: 45, scale: [0,2,3,5,7,8,10],   prog: [[0,1],[5,0],[8,0],[7,0]],   vol: .08, len: .2,  dens: .6,  drum: 'four',  bass: 'pulse',  echo: 1, arp: 1, band: { lead: 'saw2', arp: 'p25', hm: 'fme',  pad: 'cpad', bs: 'sawb', pc: [] } },
-    sky:     { name: 'Pixel Clouds',   bpm: 132, root: 55, scale: [0,2,4,6,7,9,11],   prog: [[0,0],[2,0],[9,1],[7,0]],   vol: .09, len: .2,  dens: .55, drum: 'four',  bass: 'root',   echo: 1, arp: 1, band: { lead: 'z25', arp: 'p12', hm: 'fmb',  pad: 'cpad', bs: 'trib', pc: ['dtick'] } },
-    crystal: { name: 'Final Spark',    bpm: 160, root: 49, scale: [0,2,3,6,7,8,11],   prog: [[0,1],[3,0],[8,0],[10,0]],  vol: .09, len: .14, dens: .72, drum: 'break', bass: 'pulse',  echo: 1, arp: 1, band: { lead: 'z25', arp: 'p12', hm: 'saw2', pad: 'cpad', bs: 'octb', pc: ['dtom', 'dtick'] } },
-  };
-  const mf = (m) => 440 * Math.pow(2, (m - 69) / 12);
-  Object.keys(THEMES).forEach((k, n) => {
-    const T = THEMES[k]; THEME_BPM[k] = T.bpm;
-    let a = n * 7919 + 13; const rng = () => { a = (a + 0x6D2B79F5) | 0; let x = Math.imul(a ^ (a >>> 15), 1 | a); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
-    const L = T.scale.length; let idx = L + 2; T.lead = new Array(64).fill(null);
-    for (let i = 0; i < 64; i++) {
-      const bs = i % 16, deg = T.prog[i >> 4][0];
-      if (bs === 0) { T.lead[i] = T.root + deg + 24 + (rng() < .5 ? 0 : 7); continue; }
-      if ((bs >= 14 && (i >> 4) % 2 === 1) || !(bs % 4 === 0 ? rng() < .9 : (bs % 2 === 0 ? rng() < T.dens : rng() < T.dens * .3))) continue;
-      idx = Math.max(0, Math.min(L * 2 - 1, idx + [-2, -1, -1, 0, 1, 1, 2][Math.floor(rng() * 7)]));
-      T.lead[i] = T.root + 12 + T.scale[idx % L] + 12 * Math.floor(idx / L);
-    }
-  });
-  function tone(t, freq, type, dur, vol, cut, send) {
-    const o = ctx.createOscillator(), g = ctx.createGain(), f = ctx.createBiquadFilter();
-    o.type = type; o.frequency.value = freq; f.type = 'lowpass'; f.frequency.value = cut;
-    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(f); f.connect(g); g.connect(musicGain); if (send && echo) g.connect(echo);
-    o.start(t); o.stop(t + dur + 0.02);
-  }
-  // ---------- Digital / chiptune instrument palette (pulse-wave duty cycles, NES triangle, FM bells, 1-bit noise drums) ----------
-  const _pw = {};
-  function pw(duty) {
-    if (_pw[duty]) return _pw[duty];
-    const re = new Float32Array(48), im = new Float32Array(48);
-    for (let n = 1; n < 48; n++) re[n] = (2 / (n * Math.PI)) * Math.sin(n * Math.PI * duty);
-    return (_pw[duty] = ctx.createPeriodicWave(re, im));
-  }
-  function ptone(t, freq, duty, dur, vol, cut, send, from, vib) {
-    const o = ctx.createOscillator(), g = ctx.createGain(), f = ctx.createBiquadFilter();
-    o.setPeriodicWave(pw(duty)); f.type = 'lowpass'; f.frequency.value = cut;
-    if (from) { o.frequency.setValueAtTime(from, t); o.frequency.exponentialRampToValueAtTime(freq, t + 0.03); } else o.frequency.value = freq;
-    if (vib) { const l = ctx.createOscillator(), lg = ctx.createGain(); l.frequency.value = 6; lg.gain.setValueAtTime(0, t); lg.gain.linearRampToValueAtTime(freq * 0.012, t + dur * 0.6); l.connect(lg); lg.connect(o.frequency); l.start(t); l.stop(t + dur + 0.02); }
-    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.006); g.gain.setValueAtTime(vol, t + dur * 0.55); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(f); f.connect(g); g.connect(musicGain); if (send && echo) g.connect(echo);
-    o.start(t); o.stop(t + dur + 0.02);
-  }
-  let nbuf = null;
-  function noise(t, dur, type, freq, q, vol, sweepTo) {   // 1-bit "NES noise": random +/-1 held for a few samples
-    if (!nbuf) { nbuf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate); const d = nbuf.getChannelData(0); let v = 1; for (let i = 0; i < d.length; i++) { if (i % 5 === 0) v = Math.random() < 0.5 ? -1 : 1; d[i] = v; } }
-    const s = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
-    s.buffer = nbuf; s.loop = true; f.type = type; f.frequency.setValueAtTime(freq, t); f.Q.value = q;
-    if (sweepTo) f.frequency.exponentialRampToValueAtTime(sweepTo, t + dur);
-    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + Math.min(0.006, dur / 3)); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    s.connect(f); f.connect(g); g.connect(musicGain); s.start(t); s.stop(t + dur + 0.02);
-  }
-  function fm(t, f, ratio, idx, dur, vol, send) {
-    const c = ctx.createOscillator(), m = ctx.createOscillator(), mg = ctx.createGain(), g = ctx.createGain();
-    c.frequency.value = f; m.frequency.value = f * ratio;
-    mg.gain.setValueAtTime(f * idx, t); mg.gain.exponentialRampToValueAtTime(f * 0.05, t + dur);
-    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    m.connect(mg); mg.connect(c.frequency); c.connect(g); g.connect(musicGain); if (send && echo) g.connect(echo);
-    c.start(t); m.start(t); c.stop(t + dur + 0.02); m.stop(t + dur + 0.02);
-  }
-  function inst(n, t, f, v, d) {
-    switch (n) {
-      case 'p12': ptone(t, f, 0.125, d || .14, v * 1.2, 6000, 1); break;
-      case 'p25': ptone(t, f, 0.25, d || .14, v * 1.2, 6000, 1); break;
-      case 'p50': ptone(t, f, 0.5, d || .16, v * 1.1, 5000, 1); break;
-      case 'z25': ptone(t, f, 0.25, d || .15, v * 1.3, 6500, 1, f * 1.5); break;     // pitch-drop "zap" lead
-      case 'v12': ptone(t, f, 0.125, d || .25, v * 1.3, 6000, 1, 0, true); break;    // vibrato pulse lead
-      case 'saw2': [-9, 9].forEach(c => { const o = ctx.createOscillator(), g = ctx.createGain(), fl = ctx.createBiquadFilter(); o.type = 'sawtooth'; o.frequency.value = f; o.detune.value = c;
-                    fl.type = 'lowpass'; fl.frequency.value = 3200; g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(v * .7, t + .01); g.gain.exponentialRampToValueAtTime(.0001, t + (d || .2));
-                    o.connect(fl); fl.connect(g); g.connect(musicGain); if (echo) g.connect(echo); o.start(t); o.stop(t + (d || .2) + .02); }); break;
-      case 'fmb': fm(t, f, 3.5, 1.4, .8, v * 1.4, 1); break;                          // digital bell
-      case 'fme': fm(t, f, 2, 0.9, .45, v * 1.5, 1); break;                           // digital e-piano
-      default: ptone(t, f, 0.5, d || .16, v, 5000, 1);
-    }
-  }
-  function cpad(t, notes) {
-    const dur = stepDur() * 16;
-    notes.forEach(m => { const o = ctx.createOscillator(), g = ctx.createGain(), f = ctx.createBiquadFilter();
-      o.setPeriodicWave(pw(0.25)); o.frequency.value = mf(m); f.type = 'lowpass'; f.frequency.value = 1800;
-      g.gain.setValueAtTime(.0001, t); g.gain.linearRampToValueAtTime(.014, t + .4); g.gain.linearRampToValueAtTime(.0001, t + dur - .05);
-      o.connect(f); f.connect(g); g.connect(musicGain); o.start(t); o.stop(t + dur); });
-  }
-  function dkick(t) {
-    const o = ctx.createOscillator(), g = ctx.createGain(); o.type = 'square';
-    o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(42, t + .09);
-    g.gain.setValueAtTime(.32, t); g.gain.exponentialRampToValueAtTime(.001, t + .13);
-    o.connect(g); g.connect(musicGain); o.start(t); o.stop(t + .15);
-  }
-  function dsnare(t, v) { noise(t, .12, 'bandpass', 2400, .7, v || .22); ptone(t, 130, 0.5, .07, (v || .22) * .5, 1500, 0, 260); }
-  function dhat(t, open) { noise(t, open ? .1 : .03, 'highpass', 8500, 1, open ? .08 : .05); }
-  function dtom(t, f) { ptone(t, f, 0.5, .13, .22, 900, 0, f * 1.7); }
-
-  function scheduleThemeStep(s, t) {
-    const T = THEMES[currentTheme], B = T.band, bs = s % 16, ls = s % 64, bar = ls >> 4, ch = T.prog[bar], r = T.root + ch[0] - 12;
-    const tri = [r + 12, r + 12 + (ch[1] ? 3 : 4), r + 19], sd = stepDur();
-    if (bs === 0) cpad(t, tri);
-    const d = T.drum;
-    if (d === 'four') { if (bs % 4 === 0) dkick(t); if (bs === 4 || bs === 12) dsnare(t); if (bs % 2 === 0) dhat(t, bs % 4 === 2); }
-    else if (d === 'soft') { if (bs === 0 || bs === 10) dkick(t); if (bs === 8) dsnare(t, .12); if (bs % 4 === 2) dhat(t, false); }
-    else if (d === 'half') { if (bs === 0 || bs === 10) dkick(t); if (bs === 8) dsnare(t); if (bs % 2 === 0) dhat(t, bs === 14); }
-    else { if (bs === 0 || bs === 6 || bs === 10) dkick(t); if (bs === 4 || bs === 12) dsnare(t); dhat(t, bs === 14); }
-    const hit = T.bass === 'pulse' ? [0, 3, 6, 8, 11, 14].includes(bs) : T.bass === 'root' ? (bs === 0 || bs === 8) : bs === 0;
-    if (hit) { const bf = mf(r + ((bs === 3 || bs === 11) ? 12 : 0));
-      if (B.bs === 'trib') tone(t, bf, 'triangle', .22, .36, 20000, 0); else if (B.bs === 'octb') ptone(t, bf, 0.5, .13, .22, 700, 0); else bass(t, bf); }
-    if (T.arp && B.arp && bs % 2 === 1) inst(B.arp, t, mf(tri[(bs >> 1) % 3] + 12), .028, .07);
-    B.pc.forEach(p => {
-      if (p === 'dtom') { if (bs === 3 || bs === 7 || bs === 11) dtom(t, bs === 7 ? 150 : 110); }
-      else if (p === 'dtick') { if (bs % 4 === 3) noise(t, .02, 'highpass', 9000, 1, .045); }
-    });
-    if (bar === 3 && bs >= 12) dsnare(t, .07 + .035 * (bs - 12));   // end-of-loop fill
-    const n = T.lead[ls];
-    if (n) {
-      inst(B.lead, t, mf(n), T.vol, T.len);
-      if (B.hm && bs % 4 === 0) inst(B.hm, t + sd * .02, mf(n + (B.hm === 'fme' ? 0 : 12)), T.vol * .6, T.len);
-    }
-  }
-
-  // ---------- Frog Fields theme: "Lily Pad Hop" (original, C# minor, 160 BPM) ----------
-  const NOTE_IDX = { C:0, 'C#':1, D:2, 'D#':3, E:4, F:5, 'F#':6, G:7, 'G#':8, A:9, 'A#':10, B:11 };
-  function nf(name) {
-    const m = /^([A-G]#?)(\d)$/.exec(name);
-    return 440 * Math.pow(2, (NOTE_IDX[m[1]] + (Number(m[2]) - 4) * 12 - 9) / 12);
-  }
-  // C#m - A - E - B, repeated over an 8-bar loop
-  const frogChords = [
-    { root: nf('C#3'), notes: [nf('C#4'), nf('E4'),  nf('G#4')] },
-    { root: nf('A2'),  notes: [nf('A3'),  nf('C#4'), nf('E4')]  },
-    { root: nf('E3'),  notes: [nf('E4'),  nf('G#4'), nf('B4')]  },
-    { root: nf('B2'),  notes: [nf('B3'),  nf('D#4'), nf('F#4')] },
-  ];
-  // bouncy hopping lead: [sixteenth-step within the bar, note] for each of 8 bars
-  const frogBars = [
-    [[0,'C#5'],[3,'E5'],[6,'G#5'],[8,'E5'],[10,'C#5'],[12,'B4'],[14,'C#5']],
-    [[0,'A4'],[3,'C#5'],[6,'E5'],[8,'C#5'],[10,'A4'],[12,'G#4'],[14,'A4']],
-    [[0,'B4'],[3,'E5'],[6,'G#5'],[8,'E5'],[10,'B4'],[12,'G#4'],[14,'B4']],
-    [[0,'D#5'],[3,'F#5'],[6,'B5'],[8,'F#5'],[10,'D#5'],[12,'F#5'],[14,'D#5']],
-    [[0,'G#5'],[2,'G#5'],[4,'E5'],[6,'C#5'],[8,'E5'],[11,'G#5'],[14,'B5']],
-    [[0,'A5'],[2,'A5'],[4,'E5'],[6,'C#5'],[8,'E5'],[11,'A5'],[14,'G#5']],
-    [[0,'G#5'],[2,'B5'],[4,'G#5'],[6,'E5'],[8,'G#5'],[10,'E5'],[12,'B4'],[14,'E5']],
-    [[0,'F#5'],[3,'D#5'],[6,'F#5'],[8,'B5'],[12,'G#5'],[14,'F#5']],
-  ];
-  const frogLead = new Array(128).fill(null);
-  frogBars.forEach((bar, b) => bar.forEach(([st, name]) => { frogLead[b * 16 + st] = nf(name); }));
-
-  function lead(t, freq) {
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
-    const f = ctx.createBiquadFilter();
-    o.type = 'square';
-    o.frequency.setValueAtTime(freq * 1.06, t);
-    o.frequency.exponentialRampToValueAtTime(freq, t + 0.025);
-    f.type = 'lowpass'; f.frequency.value = 3200;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.12, t + 0.008);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.19);
-    o.connect(f); f.connect(g); g.connect(musicGain);
-    if (echo) g.connect(echo);
-    o.start(t); o.stop(t + 0.2);
-  }
-
-  function sparkle(t, freq) {
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
-    o.type = 'triangle';
-    o.frequency.value = freq;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(0.045, t + 0.01);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
-    o.connect(g); g.connect(musicGain);
-    o.start(t); o.stop(t + 0.24);
-  }
-
-  function ribbit(t) {
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
-    const f = ctx.createBiquadFilter();
-    o.type = 'sawtooth';
-    o.frequency.setValueAtTime(140, t);
-    o.frequency.exponentialRampToValueAtTime(270, t + 0.06);
-    f.type = 'bandpass'; f.frequency.value = 650; f.Q.value = 4;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.2, t + 0.012);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.1);
-    o.connect(f); f.connect(g); g.connect(musicGain);
-    o.start(t); o.stop(t + 0.11);
-  }
-
-  function scheduleFrogStep(s, t) {
-    const loopStep = s % 128;
-    const barStep = s % 16;
-    const bar = Math.floor(loopStep / 16);
-    const chord = frogChords[bar % 4];
-
-    if (barStep === 0) pad(t, chord.notes);
-    if (barStep === 0 || barStep === 6 || barStep === 10) kick(t);
-    if (barStep === 4 || barStep === 12) clap(t);
-    if (barStep % 2 === 0) hat(t, barStep === 14);
-    if ([0, 3, 6, 8, 11, 14].includes(barStep)) {
-      bass(t, (barStep === 3 || barStep === 11) ? chord.root * 2 : chord.root);
-    }
-
-    const note = frogLead[loopStep];
-    if (note) lead(t, note);
-    else if (barStep % 2 === 0) sparkle(t, chord.notes[(barStep / 2) % 3] * 2);
-
-    if ((bar === 3 || bar === 7) && barStep === 14) {
-      ribbit(t);
-      ribbit(t + stepDur());
-    }
-  }
-
-
-  // ---------- sample voices: every long sample is tracked so a level change can cut it off cleanly ----------
-  const sampleVoices = [];
-  function trackVoice(src, g) {
-    const v = { src, g };
-    sampleVoices.push(v);
-    src.onended = () => { const i = sampleVoices.indexOf(v); if (i >= 0) sampleVoices.splice(i, 1); };
-    return v;
-  }
-  function stopAllSamples() {
-    if (!ctx) { sampleVoices.length = 0; return; }
-    const now = ctx.currentTime;
-    sampleVoices.splice(0).forEach(({ src, g }) => {
-      try {
-        g.gain.cancelScheduledValues(now);
-        g.gain.setValueAtTime(g.gain.value, now);
-        g.gain.linearRampToValueAtTime(0, now + 0.06);
-        src.stop(now + 0.08);
-      } catch (e) { /* already stopped */ }
-    });
-    frogSrc = null; frogStartTime = null; gearsSrc = null;
-  }
-
-  // ---------- Frog Fields instruments: one clean loop taken from the reference track ----------
-  // A single 16-beat cycle (drums + melody + bass from the SAME bars, so nothing is doubled),
-  // 44.1kHz, with a crossfaded seam, played as one gapless looping source.
-  const FROG_LOOP = (window.DOGDASH_AUDIO || {}).FROG_LOOP;
-  const frogSmp = { ready: false, buf: null, loading: false, failed: false };
-  let frogOut = null, frogSrc = null;
-  function frogLoadSamples() {
-    if (frogSmp.loading || frogSmp.ready) return;
-    if (!FROG_LOOP) { frogSmp.failed = true; return; }   // audio-data.js missing: use the synth version
-    frogSmp.loading = true;
-    const bin = atob(FROG_LOOP.b64); const u8 = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-    ctx.decodeAudioData(u8.buffer, (buf) => {
-      frogSmp.buf = buf; frogSmp.ready = true;
-      if (currentTheme === 'frog' && !frogSrc) frogStartLoop(ctx.currentTime + 0.05);
-    }, () => { frogSmp.loading = false; frogSmp.failed = true; });
-  }
-  function frogStartLoop(t) {
-    if (frogSrc || !frogSmp.ready) return;
-    if (!frogOut) { frogOut = ctx.createGain(); frogOut.gain.value = FG.out; frogOut.connect(musicGain); }
-    const src = ctx.createBufferSource(); src.buffer = frogSmp.buf; src.loop = true;
-    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(1, t + 0.02);
-    src.connect(g); g.connect(frogOut);
-    src.start(t);
-    trackVoice(src, g);
-    frogSrc = src; frogStartTime = t;
-  }
-  const FG = { out: 2.1 };
-
-
-  // ---------- Level 3 (machine) instruments: one clean loop taken from the reference track ----------
-  // A single 16-beat cycle at 140 BPM (drums + bass + synths from the same bars), 44.1kHz,
-  // crossfaded at the seam and played as one gapless looping source.
-  const GEARS_LOOP = (window.DOGDASH_AUDIO || {}).GEARS_LOOP;
-  const gearsSmp = { ready: false, buf: null, loading: false, failed: false };
-  let gearsOut = null, gearsSrc = null;
-  function gearsLoadSamples() {
-    if (gearsSmp.loading || gearsSmp.ready) return;
-    if (!GEARS_LOOP) { gearsSmp.failed = true; return; }
-    gearsSmp.loading = true;
-    const bin = atob(GEARS_LOOP.b64); const u8 = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-    ctx.decodeAudioData(u8.buffer, (buf) => {
-      gearsSmp.buf = buf; gearsSmp.ready = true;
-      if (currentTheme === 'machine' && !gearsSrc) gearsStartLoop(ctx.currentTime + 0.05);
-    }, () => { gearsSmp.loading = false; gearsSmp.failed = true; });
-  }
-  function gearsStartLoop(t) {
-    if (gearsSrc || !gearsSmp.ready) return;
-    if (!gearsOut) { gearsOut = ctx.createGain(); gearsOut.gain.value = GG.out; gearsOut.connect(musicGain); }
-    const src = ctx.createBufferSource(); src.buffer = gearsSmp.buf; src.loop = true;
-    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(1, t + 0.02);
-    src.connect(g); g.connect(gearsOut);
-    src.start(t);
-    trackVoice(src, g);
-    gearsSrc = src;
-  }
-  const GG = { out: 2.1 };
-
-  // ---------- Chaos in the Mix theme: "Chaos Sprint" (original, 172 BPM, B major / G# minor) ----------
-  // Built from measurements of the reference track: 22 bars = 6-bar gated bass-riff intro,
-  // then a 16-bar drop with a four-on-the-floor kick that glides down ~45Hz and a thick,
-  // distorted "growl" bass that changes note every beat and ducks under each kick.
-  const CH = { smp: 2.2, makeup: 0.4, det: 20, sub: 0.95, saw: 0.10, hp: 380, shelf: 24, q: 1.5, f0: 5000, f1: 9000, post: 0.62, hat: 2.6, kick: 1.0, drive: 10 };
-  const chaosCurve = (() => {
-    const n = 1024, c = new Float32Array(n);
-    for (let i = 0; i < n; i++) { const x = i / (n - 1) * 2 - 1; c[i] = Math.tanh(CH.drive * x); }
-    return c;
-  })();
-  let chaosOut = null, chaosBassBus = null;
-  function chaosInit() {
-    if (chaosOut) return;
-    const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -20; comp.knee.value = 6; comp.ratio.value = 10;
-    comp.attack.value = 0.002; comp.release.value = 0.1;
-    chaosOut = ctx.createGain(); chaosOut.gain.value = 1;
-    // makeup gain -> soft clipper (headroom of 2x because the master stage is 0.45) -> out
-    const makeup = ctx.createGain(); makeup.gain.value = CH.makeup;
-    const clip = ctx.createWaveShaper();
-    const cn = 1024, cc = new Float32Array(cn);
-    for (let i = 0; i < cn; i++) { const u = i / (cn - 1) * 2 - 1; cc[i] = Math.tanh(1.6 * u) / Math.tanh(1.6); }
-    clip.curve = cc; clip.oversample = '2x';
-    const clipOut = ctx.createGain(); clipOut.gain.value = 2;
-    chaosSmpOut = ctx.createGain(); chaosSmpOut.gain.value = CH.smp; chaosSmpOut.connect(musicGain);
-    chaosOut.connect(comp); comp.connect(makeup); makeup.connect(clip); clip.connect(clipOut); clipOut.connect(musicGain);
-    chaosBassBus = ctx.createGain(); chaosBassBus.gain.value = 1;
-    chaosBassBus.connect(chaosOut);
-  }
-
-  function chaosKick(t) {
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
-    o.type = 'sine';
-    o.frequency.setValueAtTime(300, t);
-    o.frequency.exponentialRampToValueAtTime(64, t + 0.10);
-    o.frequency.exponentialRampToValueAtTime(46, t + 0.30);
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(CH.kick, t + 0.004);
-    g.gain.setValueAtTime(CH.kick, t + 0.14);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.34);
-    o.connect(g); g.connect(chaosOut);
-    o.start(t); o.stop(t + 0.36);
-    // short click for definition
-    const c = ctx.createOscillator(); const cg = ctx.createGain();
-    c.type = 'triangle'; c.frequency.value = 1800;
-    cg.gain.setValueAtTime(0.25, t); cg.gain.exponentialRampToValueAtTime(0.0001, t + 0.012);
-    c.connect(cg); cg.connect(chaosOut); c.start(t); c.stop(t + 0.015);
-  }
-
-  // sidechain: pull the bass down on the kick, let it swell back, tiny dip before the next beat
-  function chaosDuck(t, hard) {
-    const g = chaosBassBus.gain;
-    g.cancelScheduledValues(t);
-    g.setValueAtTime(hard ? 0.08 : 0.55, t);
-    g.linearRampToValueAtTime(1, t + (hard ? 0.17 : 0.06));
-  }
-
-  // thick distorted reese/growl bass: sub sine + two detuned saws + square, through a
-  // resonant sweeping low-pass and a tanh shaper. wubs = filter sweeps per note.
-  function chaosBassNote(t, f, dur, wubs, gapDelay) {
-    const sub = ctx.createOscillator();
-    const a = ctx.createOscillator(), b = ctx.createOscillator(), c = ctx.createOscillator();
-    const hp = ctx.createBiquadFilter(), shelf = ctx.createBiquadFilter();
-    const sh = ctx.createWaveShaper(), lp = ctx.createBiquadFilter();
-    const sg = ctx.createGain(), mg = ctx.createGain(), env = ctx.createGain(), envSaw = ctx.createGain();
-    sub.type = 'sine'; sub.frequency.value = f;
-    a.type = 'sawtooth'; a.frequency.value = f * 2; a.detune.value = CH.det;
-    b.type = 'sawtooth'; b.frequency.value = f * 2; b.detune.value = -CH.det;
-    c.type = 'square';   c.frequency.value = f * 4;
-    sg.gain.value = CH.sub; mg.gain.value = CH.saw;
-    hp.type = 'highpass'; hp.frequency.value = CH.hp; hp.Q.value = 0.7;
-    shelf.type = 'highshelf'; shelf.frequency.value = 700; shelf.gain.value = CH.shelf;
-    sh.curve = chaosCurve; sh.oversample = '2x';
-    lp.type = 'lowpass'; lp.Q.value = CH.q;
-    const seg = dur / wubs, g0 = gapDelay || 0;
-    lp.frequency.setValueAtTime(CH.f0, t);
-    for (let i = 0; i < wubs; i++) {
-      lp.frequency.exponentialRampToValueAtTime(CH.f1, t + seg * (i + 0.5));
-      lp.frequency.exponentialRampToValueAtTime(CH.f0, t + seg * (i + 1));
-    }
-    env.gain.setValueAtTime(0.0001, t);
-    env.gain.exponentialRampToValueAtTime(1, t + 0.008);
-    env.gain.setValueAtTime(1, t + Math.max(0.01, dur - 0.025));
-    env.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    // sub goes straight to the bass bus so the low end stays clean
-    sub.connect(sg); sg.connect(env); env.connect(chaosBassBus);
-    // saws + square -> bright, hard-driven growl; re-enters after a short gap on note changes
-    envSaw.gain.setValueAtTime(0.0001, t);
-    envSaw.gain.setValueAtTime(0.0001, t + g0);
-    envSaw.gain.exponentialRampToValueAtTime(CH.post, t + g0 + 0.008);
-    envSaw.gain.setValueAtTime(CH.post, t + Math.max(0.01, dur - 0.025));
-    envSaw.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    a.connect(mg); b.connect(mg); c.connect(mg);
-    mg.connect(hp); hp.connect(shelf); shelf.connect(sh); sh.connect(lp);
-    lp.connect(envSaw); envSaw.connect(chaosOut);
-    [sub, a, b, c].forEach(o => { o.start(t); o.stop(t + dur + 0.03); });
-  }
-
-  function chaosHat(t, open, vel) {
-    const len = open ? 0.11 : 0.04;
-    const size = Math.floor(ctx.sampleRate * len);
-    const buf = ctx.createBuffer(1, size, ctx.sampleRate);
-    const d = buf.getChannelData(0);
-    for (let i = 0; i < size; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / size);
-    const src = ctx.createBufferSource(); src.buffer = buf;
-    const hpf = ctx.createBiquadFilter(); hpf.type = 'highpass'; hpf.frequency.value = 7000;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(CH.hat * vel, t); g.gain.exponentialRampToValueAtTime(0.0001, t + len);
-    src.connect(hpf); hpf.connect(g); g.connect(chaosOut);
-    src.start(t); src.stop(t + len + 0.01);
-  }
-
-  function chaosSnare(t) {
-    clap(t);
-    const o = ctx.createOscillator(); const g = ctx.createGain();
-    o.type = 'triangle';
-    o.frequency.setValueAtTime(230, t); o.frequency.exponentialRampToValueAtTime(150, t + 0.08);
-    g.gain.setValueAtTime(0.3, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.1);
-    o.connect(g); g.connect(chaosOut); o.start(t); o.stop(t + 0.11);
-  }
-
-  function chaosRiser(t, dur) {
-    const size = Math.floor(ctx.sampleRate * dur);
-    const buf = ctx.createBuffer(1, size, ctx.sampleRate);
-    const d = buf.getChannelData(0);
-    for (let i = 0; i < size; i++) d[i] = Math.random() * 2 - 1;
-    const src = ctx.createBufferSource(); src.buffer = buf;
-    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 2.5;
-    bp.frequency.setValueAtTime(300, t); bp.frequency.exponentialRampToValueAtTime(7000, t + dur);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.28, t + dur);
-    src.connect(bp); bp.connect(g); g.connect(chaosOut);
-    src.start(t); src.stop(t + dur);
-  }
-
-  function chaosCrash(t) {
-    const size = Math.floor(ctx.sampleRate * 0.9);
-    const buf = ctx.createBuffer(1, size, ctx.sampleRate);
-    const d = buf.getChannelData(0);
-    for (let i = 0; i < size; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / size, 2);
-    const src = ctx.createBufferSource(); src.buffer = buf;
-    const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 4500;
-    const g = ctx.createGain(); g.gain.value = 0.3;
-    src.connect(hp); hp.connect(g); g.connect(chaosOut);
-    src.start(t); src.stop(t + 0.9);
-  }
-
-  // note frequencies (Hz): B1 C2 C#2 | G#1 A#1 D#1 E1 D1 A1 D#2
-  const cB1 = 61.74, cC2 = 65.41, cCs2 = 69.30, cGs1 = 51.91, cAs1 = 58.27;
-  const cDs1 = 38.89, cE1 = 41.20, cD1 = 36.71, cA1 = 55.00;
-  // intro: three 2-bar gated riffs. [start 16th, note, 16ths long] — a 3-3-2-6-2 rhythm
-  const chaosIntro = [
-    [[2, cB1, 5], [8, cC2, 5], [14, cB1, 2.5], [18, cGs1, 10.5], [30, cAs1, 2]],
-    [[2, cCs2, 5], [8, cCs2, 5], [14, cCs2, 2.5], [18, cDs1, 10.5], [30, cDs1, 2]],
-    [[2, cB1, 5], [8, cB1, 5], [14, cB1, 2.5], [18, cGs1, 10.5], [30, cE1, 2]],
-  ];
-  // drop: one bass note per beat, a 16-beat (4-bar) cycle
-  const chaosDrop = [
-    cCs2, cCs2, cCs2, cCs2,
-    cE1, cDs1, cD1, cE1,
-    cB1, cAs1, cB1, cB1,  cB1, cB1, cB1, cB1,
-  ];
-
-  // 22 bars: 6 intro + 16 drop
-  function scheduleChaosSynth(s, t) {
-    chaosInit();
-    const loop = s % 352;
-    const sd = stepDur();
-
-    if (loop < 96) {
-      // ---- intro: gated bass riff, no kick ----
-      const blk = Math.floor(loop / 32), st = loop % 32;
-      chaosIntro[blk].forEach(([at, f, len]) => {
-        if (st === at) chaosBassNote(t, f, len * sd, len > 6 ? 3 : 1);
-      });
-      if (loop % 4 === 2) chaosHat(t, false, 0.7);
-      if (loop === 64) chaosRiser(t, 32 * sd);
-      if (loop >= 88 && loop % 2 === 0) chaosSnare(t); // snare roll into the drop
-      return;
-    }
-
-    // ---- drop ----
-    const d = loop - 96;
-    const barStep = d % 16;
-    const beat = Math.floor(d / 4) % 16;
-    if (d === 0) chaosCrash(t);
-    if (d % 4 === 0) {
-      chaosKick(t);
-      chaosDuck(t, true);
-      const prev = chaosDrop[(beat + 15) % 16];
-      if (chaosDrop[beat] !== prev) {
-        let run = 1;
-        while (run < 8 && chaosDrop[(beat + run) % 16] === chaosDrop[beat]) run++;
-        chaosBassNote(t, chaosDrop[beat], run * 4 * sd * 0.97, run * 2, 0.13);
-      }
-    } else if (d % 4 === 3) {
-      chaosDuck(t, false);
-    }
-    if (barStep === 4 || barStep === 12) chaosSnare(t);
-    chaosHat(t, barStep % 4 === 2, barStep % 2 === 0 ? 1 : 0.55);
-    if (Math.floor(d / 16) % 4 === 3 && barStep >= 14) chaosSnare(t);
-  }
-
-  // ---------- Chaos Sprint instruments: real samples taken from the reference track ----------
-  // kick / hat / accent come from its drum layer, the bass from its bass layer (16 beats of
-  // the 4-bar riff), and the intro notes from its intro. They are re-sequenced here.
-  const CHAOS_SAMPLES = (window.DOGDASH_AUDIO || {}).CHAOS_SAMPLES;
-  const chaosSmp = { ready: false, kick: null, hat: null, acc: null, intro: {}, bass: [] };
-  let chaosSmpOut = null;
-  function chaosLoadSamples() {
-    if (chaosSmp.loading || chaosSmp.failed) return;
-    if (!CHAOS_SAMPLES) { chaosSmp.failed = true; return; }
-    chaosSmp.loading = true;
-    const dec = (g) => {
-      const bin = atob(g.b64); const u8 = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-      return new Promise((res, rej) => { ctx.decodeAudioData(u8.buffer, res, rej); });
-    };
-    const cut = (buf, start, len, rate) => {
-      const k = buf.sampleRate / rate;
-      const a = Math.round(start * k), n = Math.max(1, Math.round(len * k));
-      const o = ctx.createBuffer(1, n, buf.sampleRate);
-      o.getChannelData(0).set(buf.getChannelData(0).subarray(a, a + n));
-      return o;
-    };
-    Promise.all(['A', 'B', 'C'].map(k => dec(CHAOS_SAMPLES[k]))).then(([A, B, C]) => {
-      const ia = CHAOS_SAMPLES.A.idx, ib = CHAOS_SAMPLES.B.idx, ic = CHAOS_SAMPLES.C.idx;
-      const ra = CHAOS_SAMPLES.A.rate, rb = CHAOS_SAMPLES.B.rate, rc = CHAOS_SAMPLES.C.rate;
-      chaosSmp.kick = cut(A, ia.kick[0], ia.kick[1], ra);
-      chaosSmp.hat = cut(A, ia.hat[0], ia.hat[1], ra);
-      chaosSmp.acc = cut(A, ia.acc[0], ia.acc[1], ra);
-      Object.keys(ib).forEach(k => { chaosSmp.intro[k] = cut(B, ib[k][0], ib[k][1], rb); });
-      for (let i = 0; i < 16; i++) chaosSmp.bass.push(cut(C, ic['d' + i][0], ic['d' + i][1], rc));
-      chaosSmp.ready = true;
-      // start the track from its first note once the real instruments are loaded
-      if (currentTheme === 'chaos' && started) { step = 0; nextStepTime = ctx.currentTime + 0.05; trackEpoch = nextStepTime; }
-    }).catch(() => { chaosSmp.loading = false; chaosSmp.failed = true; });
-  }
-  function chaosPlay(buf, t, gain, maxLen) {
-    const src = ctx.createBufferSource(); src.buffer = buf;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(gain, t);
-    if (maxLen && maxLen < buf.duration) {
-      g.gain.setValueAtTime(gain, t + maxLen - 0.02);
-      g.gain.linearRampToValueAtTime(0, t + maxLen);
-    }
-    src.connect(g); g.connect(chaosSmpOut);
-    src.start(t); if (maxLen) src.stop(t + maxLen + 0.01);
-    trackVoice(src, g);
-  }
-  // intro event table: [step, sample, max length in steps]; 3 blocks of 32 steps
-  const chaosIntroEv = [
-    [0, 'B1', 4], [6, 'C2', 4], [12, 'B1', 2], [16, 'Gs1', 10], [28, 'As1', 2],
-    [32, 'Cs2', 4], [38, 'Cs2', 4], [44, 'Cs2', 2], [48, 'Ds1', 10], [60, 'Ds1', 2],
-    [64, 'B1', 4], [70, 'B1', 4], [76, 'B1', 2], [80, 'Gs1', 10], [92, 'E1', 2],
-  ];
-  const CHAOS_DROP_AT = 97, CHAOS_LEN = 97 + 256;
-
-  function scheduleChaosSamples(s, t) {
-    const loop = s % CHAOS_LEN;
-    const sd = stepDur();
-    if (loop < CHAOS_DROP_AT) {
-      for (const [at, name, len] of chaosIntroEv) {
-        if (at === loop) chaosPlay(chaosSmp.intro[name], t, 1, len * sd);
-      }
-      return;
-    }
-    const d = loop - CHAOS_DROP_AT;
-    const bar = Math.floor(d / 16), barStep = d % 16, beat = Math.floor(d / 4);
-    if (d % 4 === 0) {
-      chaosPlay(chaosSmp.kick, t, 1);
-      chaosPlay(chaosSmp.bass[beat % 16], t, 1);
-    }
-    // hats: every 16th except two gaps, accented on the even steps
-    if (barStep % 4 === 0) chaosPlay(chaosSmp.hat, t, 0.6);
-    else if (barStep !== 3 && barStep !== 11) chaosPlay(chaosSmp.hat, t, barStep % 2 === 0 ? 0.9 : 0.5);
-    if (barStep === 6 || barStep === 14) chaosPlay(chaosSmp.acc, t, 0.8);
-    if (bar % 4 === 3 && barStep >= 12) chaosPlay(chaosSmp.acc, t, 0.55 + (barStep - 12) * 0.12);
-  }
-
-  function scheduleChaosStep(s, t) {
-    chaosInit();
-    if (!chaosSmp.ready) {
-      if (chaosSmp.failed) { scheduleChaosSynth(s, t); return; }
-      chaosLoadSamples();
-      return;
-    }
-    scheduleChaosSamples(s, t);
-  }
-
-  function scheduleStep(s, t) {
-    if (THEMES[currentTheme]) { scheduleThemeStep(s, t); return; }
-    if (currentTheme === 'chaos') { scheduleChaosStep(s, t); return; }
-    if (currentTheme === 'frog') {
-      if (frogSmp.ready) { if (!frogSrc) frogStartLoop(t); return; }
-      if (frogSmp.failed) { scheduleFrogStep(s, t); return; }
-      frogLoadSamples();
-      return;
-    }
-    if (currentTheme === 'machine' && !gearsSmp.failed) {
-      if (gearsSmp.ready) { if (!gearsSrc) gearsStartLoop(t); return; }
-      gearsLoadSamples();
-      return;
-    }
-    const barStep = s % 16;
-    const loopStep = s % 64;
-    const isSpace = currentTheme === 'space';
-    const chords = isSpace ? spaceChordDefs : chordDefs;
-    const melody = isSpace ? spaceMelody : MELODY;
-    const chord = chords[Math.floor(loopStep / 16)];
-
-    if (barStep === 0) pad(t, chord.notes);
-    if (barStep % 4 === 0) kick(t);
-    if (barStep === 4 || barStep === 12) clap(t);
-    if (barStep === 0 || barStep === 8) bass(t, chord.root / 2);
-    hat(t, barStep % 4 === 2);
-
-    const note = melody[loopStep];
-    if (note) {
-      if (isSpace) bell(t, note); else pluck(t, note);
-    }
-  }
-
-  function api_beatGrid() { try { return currentAPI.beatGrid(); } catch (e) { return null; } }
-  let currentAPI = null;
-
-  function scheduler() {
-    while (nextStepTime < ctx.currentTime + scheduleAheadTime) {
-      scheduleStep(step, nextStepTime);
-      nextStepTime += stepDur();
-      step++;
-    }
-    timerId = setTimeout(scheduler, lookaheadMs);
-  }
+  const MASTER = 0.45, MUSIC = 1.2;   // the songs are all levelled to the same loudness; MUSIC sets them against the jump sounds
+  let ctx = null, master = null, musicGain = null, started = false;
+  let muted = localStorage.getItem('dogdash_muted') === '1';
+  let wanted = null;          // the level whose song should be playing
+  let song = null;            // what is playing: { id, src, gain }
+  let bus = null, analyser = null, freq = null;   // every song goes through bus; analyser listens there for the floor pulse
+  const level = { prev: new Uint8Array(64), avg: 0, pulse: 0, t: 0 };
+  let fallback = null;        // an <audio> element, used only when the file can't be fetched (game opened from disk)
+  const files = new Map();    // level id -> Promise of the song's MP3 bytes (fetched ahead, before sound is allowed)
+  const buffers = new Map();  // level id -> Promise of the decoded song
 
   function init() {
     if (ctx) return;
     ctx = new (window.AudioContext || window.webkitAudioContext)();
     master = ctx.createGain();
-    master.gain.value = muted ? 0 : 0.45;
+    master.gain.value = muted ? 0 : MASTER;
     master.connect(ctx.destination);
     musicGain = ctx.createGain();
-    musicGain.gain.value = 1;
+    musicGain.gain.value = MUSIC;
     musicGain.connect(master);
-    // dotted-eighth echo used by the Frog Fields lead
-    echo = ctx.createDelay(1.0);
-    echo.delayTime.value = stepDur() * 3;
-    const echoFb = ctx.createGain(); echoFb.gain.value = 0.32;
-    const echoWet = ctx.createGain(); echoWet.gain.value = 0.28;
-    echo.connect(echoFb); echoFb.connect(echo);
-    echo.connect(echoWet); echoWet.connect(musicGain);
+    // listened to before the volume and mute, so the floor keeps pulsing with the sound off
+    bus = ctx.createGain();
+    bus.connect(musicGain);
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    analyser.smoothingTimeConstant = 0;
+    bus.connect(analyser);
+    freq = new Uint8Array(analyser.frequencyBinCount);
   }
 
-  function setMusicMuted(silent) {
-    if (!ctx || !musicGain) return;
-    musicGain.gain.setTargetAtTime(silent ? 0 : 1, ctx.currentTime, 0.15);
+  // each song is downloaded and decoded once; only the newest two are kept, so memory stays small
+  function remember(map, id, p) {
+    p.catch(() => map.delete(id));
+    map.set(id, p);
+    for (const k of map.keys()) if (map.size > 2 && k !== id && (!song || k !== song.id)) map.delete(k);
+    return p;
+  }
+  function fetchFile(id) {
+    return files.get(id) || remember(files, id,
+      fetch(songUrl(id)).then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }));
+  }
+  function load(id) {
+    // decodeAudioData takes the bytes over, so it gets a copy; the callback form also works on older Safari
+    return buffers.get(id) || remember(buffers, id,
+      fetchFile(id).then(data => new Promise((ok, fail) => ctx.decodeAudioData(data.slice(0), ok, fail))));
+  }
+
+  function stopSong(fade) {
+    if (song) {
+      const s = song, t = ctx.currentTime;
+      s.gain.gain.cancelScheduledValues(t);
+      s.gain.gain.setValueAtTime(s.gain.gain.value, t);
+      s.gain.gain.linearRampToValueAtTime(0, t + fade);
+      try { s.src.stop(t + fade + 0.05); } catch (e) {}
+      song = null;
+    }
+    if (fallback) { fallback.pause(); fallback = null; }
+  }
+
+  function play(id) {
+    if (!started || !id) return;
+    load(id).then(buf => {
+      if (wanted !== id || (song && song.id === id)) return;   // the player moved on, or it's already playing
+      stopSong(0.5);
+      const T = TRACKS[id], src = ctx.createBufferSource(), gain = ctx.createGain();
+      src.buffer = buf;
+      src.loop = true;
+      src.loopStart = T.loopStart;
+      src.loopEnd = Math.min(T.loopEnd, buf.duration);
+      const t0 = ctx.currentTime + 0.05;
+      gain.gain.setValueAtTime(0, t0);
+      gain.gain.linearRampToValueAtTime(1, t0 + 0.03);
+      src.connect(gain); gain.connect(bus);
+      src.start(t0, 0);
+      song = { id, src, gain };
+    }).catch(() => { if (location.protocol === 'file:') playFallback(id); });   // otherwise the next run tries again
+  }
+
+  // opened straight from disk, browsers won't let the page fetch the file, but an <audio> element can still play it
+  function playFallback(id) {
+    if (wanted !== id || (fallback && fallback._id === id)) return;
+    stopSong(0.3);
+    const el = new Audio(songUrl(id));
+    el.loop = true;
+    el.volume = Math.min(1, MASTER * MUSIC);
+    el.muted = muted;
+    el.addEventListener('error', () => { if (fallback === el) fallback = null; });
+    el.play().catch(() => {});
+    fallback = el;
+    fallback._id = id;
+  }
+
+  // 0..1 for the floor glow: jumps up when the kick or bass hits (a sudden rise in energy under ~160 Hz, compared
+  // with the song's own recent average) and fades out, so it works the same for every song with no beat data
+  function pulse() {
+    if (!analyser || !song || ctx.state !== 'running') return 0;
+    analyser.getByteFrequencyData(freq);
+    const top = Math.max(2, Math.round(160 / (ctx.sampleRate / analyser.fftSize)));
+    const now = performance.now() / 1000, dt = Math.min(0.1, Math.max(0.001, now - level.t));
+    level.t = now;
+    let rise = 0;
+    for (let i = 1; i <= top; i++) { rise += Math.max(0, freq[i] - level.prev[i]); level.prev[i] = freq[i]; }
+    rise /= top * 255;
+    level.avg += (rise - level.avg) * Math.min(1, dt);
+    const hit = Math.min(1, Math.max(0, (rise - level.avg * 1.6) / Math.max(0.004, level.avg * 3)));
+    level.pulse = Math.max(hit, level.pulse * Math.exp(-dt * 7));
+    return level.pulse;
   }
 
   function start() {
     init();
     if (ctx.state === 'suspended') ctx.resume();
-    if (started) return;
+    if (started && (song || fallback)) return;
     started = true;
-    nextStepTime = ctx.currentTime + 0.08;
-    step = 0;
-    trackEpoch = nextStepTime;
-    scheduler();
+    play(wanted);   // first run, or the song couldn't be downloaded last time (e.g. no connection): try again
   }
 
-  // rhythmic accent stab layered on top of the beat every time the player jumps/teleports/thrusts
+  function setTheme(id) {
+    if (!TRACKS[id]) id = 'classic';
+    if (id === wanted) return;      // re-applying the same level must not restart the song
+    wanted = id;
+    fetchFile(id).catch(() => {});   // start downloading now, so it's ready by the first tap
+    if (started) play(id);
+  }
+
+  function setMusicMuted(silent) {
+    if (fallback) fallback.muted = muted || silent;
+    if (!ctx || !musicGain) return;
+    musicGain.gain.setTargetAtTime(silent ? 0 : MUSIC, ctx.currentTime, 0.15);
+  }
+
+  // short rising blip on jumps, flips and pickups
   function accent(freq = 660) {
     if (!ctx) return;
     const t = ctx.currentTime;
@@ -1458,40 +796,19 @@ const AudioEngine = (() => {
   function toggleMute() {
     muted = !muted;
     try { localStorage.setItem('dogdash_muted', muted ? '1' : '0'); } catch (e) {}
-    if (master) master.gain.setTargetAtTime(muted ? 0 : 0.45, ctx.currentTime, 0.05);
+    if (master) master.gain.setTargetAtTime(muted ? 0 : MASTER, ctx.currentTime, 0.05);
+    if (fallback) fallback.muted = muted;
     return muted;
   }
 
-  const api = { themeName: (id) => (THEMES[id] ? THEMES[id].name : null), pauseAudio: () => { try { if (ctx && ctx.state === 'running') ctx.suspend(); } catch (e) {} }, resumeAudio: () => { try { if (ctx && ctx.state !== 'running') ctx.resume(); } catch (e) {} }, start, accent, crash, toggleMute, isMuted: () => muted, setTheme: (t) => {
-      bpm = THEME_BPM[t] || 140;
-      if (t === currentTheme) return;      // re-applying the same level must not restart / overlap the music
-      currentTheme = t;
-      stopAllSamples();
-      // create the audio context + decode this level's real instruments before the first tap
-      try { init(); } catch (e) { /* audio not available yet */ }
-      if (ctx) { if (t === 'frog') frogLoadSamples(); else if (t === 'chaos') chaosLoadSamples(); else if (t === 'machine') gearsLoadSamples(); }
-      if (echo) echo.delayTime.value = stepDur() * 3;
-      if (ctx && started) { step = 0; nextStepTime = ctx.currentTime + 0.1; trackEpoch = nextStepTime; }
-    }, setMusicMuted,
-    // ---- beat clock for gameplay: beat times are t0 + j*beat (any integer j), in audio-context seconds ----
-    now: () => (ctx ? ctx.currentTime : 0),
-    latency: () => (ctx ? (ctx.outputLatency || ctx.baseLatency || 0) : 0),
-    timing: () => ({ bpm: THEME_BPM[currentTheme] || 140, jumpBeats: (currentTheme === 'frog' || currentTheme === 'chaos') ? 2 : 1.5 }),
-    beatGrid: () => {
-      if (!ctx || !started) return null;
-      if (currentTheme === 'frog') {
-        if (!frogSrc || frogStartTime === null || !frogSmp.buf) return null;
-        return { t0: frogStartTime + 0.348, beat: frogSmp.buf.duration / 16 };   // first kick is 0.348s into the loop
-      }
-      const sd = stepDur();
-      if (currentTheme === 'chaos') {
-        if (!chaosSmp.ready) return null;
-        return { t0: trackEpoch + 97 * sd, beat: 4 * sd };                      // the drop's kick grid
-      }
-      return { t0: trackEpoch, beat: 4 * sd };
-    } };
-  currentAPI = api;
-  return api;
+  return {
+    start, setTheme, setMusicMuted, accent, crash, toggleMute,
+    isMuted: () => muted,
+    trackName: (id) => (TRACKS[id] ? TRACKS[id].title + ' · ' + TRACKS[id].by : ''),
+    pauseAudio: () => { try { if (ctx && ctx.state === 'running') ctx.suspend(); } catch (e) {} if (fallback) fallback.pause(); },
+    resumeAudio: () => { try { if (ctx && ctx.state !== 'running') ctx.resume(); } catch (e) {} if (fallback && started) fallback.play().catch(() => {}); },
+    pulse,
+  };
 })();
 
 const trackLabelEl = document.getElementById('trackLabel');
@@ -1764,14 +1081,10 @@ function drawThemedScene() {
 
 function applyLevelTheme() {
   canvas.style.background = LEVEL.sky;
-  const isFrogFields = LEVEL.special === 'space';
-  const isChaos = LEVEL.special === 'mixed';
-  const isMachine = LEVEL.special === 'machine';
-  const themeName = AudioEngine.themeName(LEVEL.id);
-  AudioEngine.setTheme(themeName ? LEVEL.id : isChaos ? 'chaos' : isFrogFields ? 'frog' : isMachine ? 'machine' : 'default');
+  AudioEngine.setTheme(LEVEL.id);
   AudioEngine.setMusicMuted(false);
-  trackLabelEl.textContent = themeName ? '🎵 ' + themeName : isChaos ? '🎵 Chaos Sprint' : isMachine ? '🎵 Gear Grind' : '🎵 Lily Pad Hop';
-  trackLabelEl.classList.toggle('visible', !!themeName || isFrogFields || isChaos || isMachine);
+  trackLabelEl.textContent = '🎵 ' + AudioEngine.trackName(LEVEL.id);
+  trackLabelEl.classList.add('visible');
   bestEl.textContent = 'BEST: ' + getLevelBest(levelIndex);
 }
 
@@ -2968,13 +2281,9 @@ function fillView() {
   ctx.fillRect(VIEW.x0 - 12, VIEW.y0 - 12, VIEW.x1 - VIEW.x0 + 24, VIEW.y1 - VIEW.y0 + 24);
 }
 
-// 1 on each beat of the music, fading to 0 before the next one (0 while the music isn't running)
+// jumps towards 1 on each kick / bass hit of the music and fades out (0 while no music is playing)
 function beatPulse() {
-  const g = AudioEngine.beatGrid();
-  if (!g || !(g.beat > 0)) return 0;
-  const t = AudioEngine.now() - AudioEngine.latency() - g.t0;
-  if (t < 0) return 0;
-  return Math.exp(-((t / g.beat) % 1) * 5);
+  return AudioEngine.pulse();
 }
 
 // the sky's colours are spread from the top of the screen down to the ground, however tall the screen is
